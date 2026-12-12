@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+.adk/
+*.db
+credentials.json
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
