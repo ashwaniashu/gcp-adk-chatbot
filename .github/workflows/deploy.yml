@@ -1,0 +1,100 @@
+name: Deploy ADK chatbot
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-ai-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Validate, build, and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PROJECT_ID: project-1ed3893d-543a-48ad-ae3
+      REGION: us-central1
+      CLUSTER_NAME: ai-platform-cluster
+      NAMESPACE: ai-dev
+      AR_REPOSITORY: ai-docker-repo
+      IMAGE_NAME: adk-chatbot
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Validate application and manifests
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: -r requirements.txt
+          python -m compileall -q chat_agent
+          python -c "from pathlib import Path; import yaml; paths=('gke/dev.yml','gke/ingress.yml','gke/rbac.yml'); docs={path:list(yaml.safe_load_all(Path(path).read_text(encoding='utf-8'))) for path in paths}; assert all(docs.values()), 'A Kubernetes manifest has no resources'; assert [d['kind'] for d in docs['gke/dev.yml']] == ['ConfigMap','Deployment']; assert docs['gke/dev.yml'][1]['spec']['template']['spec']['containers'][0]['image'] == '__IMAGE__'; print('Python compilation and Kubernetes YAML validation passed.')"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+          install_components: kubectl
+
+      - name: Build and publish image
+        id: image
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/${IMAGE_NAME}:${GITHUB_SHA}"
+          echo "IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          docker build --tag "${IMAGE}" .
+          docker push "${IMAGE}"
+
+      - name: Get GKE credentials
+        uses: google-github-actions/get-gke-credentials@3da1e46a907576cefaa90c484278bb5b259dd395 # v3.0.0
+        with:
+          cluster_name: ${{ env.CLUSTER_NAME }}
+          location: ${{ env.REGION }}
+          project_id: ${{ env.PROJECT_ID }}
+          namespace: ${{ env.NAMESPACE }}
+          use_auth_provider: false
+
+      - name: Apply application configuration and deploy
+        run: |
+          sed "s|__IMAGE__|${IMAGE}|g" gke/dev.yml | kubectl apply -f -
+          kubectl rollout status "deployment/${IMAGE_NAME}" \
+            --namespace "${NAMESPACE}" \
+            --timeout=5m
+
+      - name: Write deployment summary
+        if: success()
+        run: |
+          {
+            echo "## ADK chatbot deployment succeeded"
+            echo
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Image: \`${IMAGE}\`"
+            echo "- Cluster: \`${CLUSTER_NAME}\` (\`${REGION}\`)"
+            echo "- Namespace: \`${NAMESPACE}\`"
+            echo "- Application: https://ashwani-ai.duckdns.org"
+            echo
+            echo "Only the application ConfigMap and Deployment were applied; Ingress, IAP, BackendConfig, certificate, and Service were left unchanged."
+          } >> "${GITHUB_STEP_SUMMARY}"

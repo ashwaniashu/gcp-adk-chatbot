@@ -5,4 +5,7 @@
 **/*.db
 .venv
 .git
-credentials.json
+**/credentials*.json
+**/*service-account*.json
+**/*.pem
+**/*.key
